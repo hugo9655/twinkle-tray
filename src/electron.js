@@ -1399,6 +1399,10 @@ function processSettings(newSettings = {}, sendUpdate = true) {
       doRestartPanel = true
     }
 
+    if (newSettings.hideDisplays !== undefined) {
+      setTrayPercent()
+    }
+
     if (newSettings.icon !== undefined) {
       if (tray) {
         tray.setImage(getTrayIconPath())
@@ -1918,12 +1922,12 @@ async function doHotkey(hotkey, options = {}) {
 
             if (applicable) {
               // Determine new value
-              newValue = 0
+              let newValue
 
               if (action.type === "offset") {
                 let currentValue = 0
                 if (action.target === "brightness") {
-                  currentValue = monitor.brightness
+                  currentValue = Number(monitor.brightness)
                 } else if (action.target === "sdr") {
                   currentValue = monitor.sdrLevel ?? 0
                 } else if (action.target === "contrast") {
@@ -1980,11 +1984,16 @@ async function doHotkey(hotkey, options = {}) {
                   }
                 }
 
-                newValue = action.values[hotkeyCycleIndexes[hotkey.id]];
+                // Settings stores edited entries as strings. Keep the selected
+                // level numeric for the next offset hotkey or tray scroll.
+                const value = action.values[hotkeyCycleIndexes[hotkey.id]]
+                if (value == null || String(value).trim() === "") continue
+                newValue = Number(value)
               } else if (action.type === "set") {
                 newValue = parseInt(action.value);
               }
 
+              if (!Number.isFinite(newValue)) continue
               hotkeyMonitors.push({
                 monitor,
                 value: newValue
@@ -2057,6 +2066,12 @@ function hotkeyOverlayStart(timeout = 3000, force = true) {
   hotkeyOverlayTimeout = setTimeout(() => hotkeyOverlayHide(force), timeout)
 }
 
+function isVisibleBrightnessMonitor(monitor) {
+  if (!monitor || settings.hideDisplays?.[monitor.key] === true) return false
+  return monitor.type === "ddcci" || monitor.type === "studio-display" ||
+    monitor.type === "wmi" || monitor.type === "software" || usesGammaSlider(monitor)
+}
+
 async function hotkeyOverlayShow() {
   if (currentOverlayType() === "disabled") return false;
   if (!mainWindow) return false;
@@ -2068,10 +2083,7 @@ async function hotkeyOverlayShow() {
   setAlwaysOnTop(true)
   sendToAllWindows("display-mode", "overlay")
   panelState = "overlay"
-  let monitorCount = 0
-  Object.values(monitors).forEach((monitor) => {
-    if ((monitor.type === "ddcci" || monitor.type === "studio-display" || monitor.type === "wmi" || monitor.type === "software" || usesGammaSlider(monitor)) && (settings?.hideDisplays?.[monitor.key] !== true)) monitorCount++;
-  })
+  let monitorCount = Object.values(monitors).filter(isVisibleBrightnessMonitor).length
 
   if (monitorCount && settings.linkedLevelsActive) {
     monitorCount = 1
@@ -2271,22 +2283,38 @@ const localization = {
   languages: []
 }
 let T = new Translate(localization.desired, localization.default)
-function getLocalization() {
-  // Detect language
-  let detected = app.getLocale()
 
-  if (detected === "zh-CN") {
-    detected = "zh_Hans"
-  } else if (detected === "zh-TW" || detected === "zh-HK" || detected === "zh-MO") {
-    detected = "zh-Hant"
-  } else if (detected?.split("-")[0] === "pt") {
-    detected = app.getLocale()
-  } else {
-    detected = detected?.split("-")[0]
+function getSystemLanguage() {
+  // Keep the original file IDs (including zh_Hans) for loading and Settings.
+  const available = new Map(localization.languages.map(({ id }) => [id.replaceAll("_", "-"), id]))
+  let preferred = []
+  try {
+    preferred = app.getPreferredSystemLanguages?.() ?? []
+  } catch (e) {
+    console.log("Couldn't read preferred system languages.", e)
   }
 
-  // Use detected if user has not selected one
-  localization.detected = (settings.language == "system" ? detected : settings.language)
+  // Chromium's application locale can be English on a non-English system.
+  for (const tag of [...preferred, app.getLocale()]) {
+    let locale
+    try {
+      locale = new Intl.Locale(tag.replaceAll("_", "-"))
+    } catch {
+      continue
+    }
+    const { language, region } = locale
+    // Infer the script for region-only tags such as zh-TW and zh-SG.
+    const id = available.get(locale.baseName)
+      || available.get(`${language}-${locale.maximize().script}`)
+      || available.get(`${language}-${region}`)
+      || available.get(language)
+    if (id) return id
+  }
+  return "en"
+}
+
+function getLocalization() {
+  localization.detected = settings.language === "system" ? getSystemLanguage() : settings.language
 
   // Get default localization file
   try {
@@ -3524,41 +3552,32 @@ function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness
 
 function updateAllBrightness(brightness, mode = "offset") {
 
+  // The first visible slider supplies the shared level. Skip hidden displays
+  // before changing their cached brightness or queuing any writes.
+  const targets = Object.values(monitors).filter(monitor =>
+    settings.hideDisplays?.[monitor.key] !== true && (monitor.type !== "none" || usesGammaSlider(monitor)))
   let linkedLevelVal
 
-  // Update internal brightness values
-  for (let key in monitors) {
-    const monitor = monitors[key]
-    if (monitor.type !== "none" || usesGammaSlider(monitor)) {
+  for (const monitor of targets) {
+    const useSDR = settings.sdrAsMainSliderDisplays?.[monitor.key] && monitor.hdr === "active"
+    const current = useSDR ? monitor.sdrLevel : monitor.brightness
+    let level = minMax(mode === "set" ? brightness : brightness + current)
 
-      // Replace DDC/CI brightness with SDR
-      if(settings.sdrAsMainSliderDisplays?.[monitor.key] && monitor.hdr === "active") {
-        monitor.brightness = monitor.sdrLevel
-      }
-
-      let normalizedAdjust = minMax(mode == "set" ? brightness : brightness + monitor.brightness)
-
-      // Use linked levels, if applicable
-      if (settings.linkedLevelsActive) {
-        // Set shared brightness value if not set
-        if (linkedLevelVal) {
-          normalizedAdjust = linkedLevelVal
-        } else {
-          linkedLevelVal = normalizedAdjust
-        }
-      }
-
-      monitors[key].brightness = normalizedAdjust
-      if(settings.sdrAsMainSliderDisplays?.[monitor.key]) monitors[key].sdrLevel = normalizedAdjust;
+    if (settings.linkedLevelsActive) {
+      linkedLevelVal ??= level
+      level = linkedLevelVal
     }
+
+    monitor.brightness = level
+    if (useSDR) monitor.sdrLevel = level
   }
 
   // Update UI
   sendToAllWindows('monitors-updated', monitors);
 
   // Send brightness updates
-  for (let key in monitors) {
-    updateBrightnessThrottle(monitors[key].id, monitors[key].brightness, true, false)
+  for (const monitor of targets) {
+    updateBrightnessThrottle(monitor.id, monitor.brightness, true, false)
   }
 }
 
@@ -4770,7 +4789,7 @@ function createTray() {
 
   const { Tray } = require('electron')
   tray = new Tray(getTrayIconPath())
-  tray.setToolTip('Twinkle Tray' + (isDev ? " (Dev)" : ""))
+  setTrayPercent()
   setTrayMenu()
   tray.on("click", async () => toggleTray(true))
 
@@ -4879,21 +4898,21 @@ function getDebugTrayMenuItems() {
 }
 
 function setTrayPercent() {
+  if (!tray) return
   try {
-    if (tray) {
-      let averagePerc = 0
-      let i = 0
-      for (let key in monitors) {
-        if (monitors[key].type === "ddcci" || monitors[key].type === "wmi" || monitors[key].type === "software" || usesGammaSlider(monitors[key])) {
-          i++
-          averagePerc += monitors[key].brightness
-        }
-      }
-      if (i > 0) {
-        averagePerc = Math.round(averagePerc / i)
-        tray.setToolTip('Twinkle Tray' + (isDev ? " (Dev)" : "") + ' (' + averagePerc + '%)')
-      }
+    let total = 0
+    let count = 0
+    for (const monitor of Object.values(monitors)) {
+      if (!isVisibleBrightnessMonitor(monitor)) continue
+      // Cycle hotkeys can supply the level as a numeric string.
+      let level = monitor.brightness
+      if (typeof level === "string" && level.trim()) level = Number(level)
+      if (!Number.isFinite(level)) continue
+      total += level
+      count++
     }
+    const percentage = count ? ` (${Math.round(total / count)}%)` : ""
+    tray.setToolTip('Twinkle Tray' + (isDev ? " (Dev)" : "") + percentage)
   } catch (e) {
     console.log(e)
   }
@@ -5117,6 +5136,9 @@ function createSettings() {
 
   const { width, height } = screen.getPrimaryDisplay().workAreaSize
 
+  // Sort before serializing the settings, without moving rows while editing.
+  sortAdjustmentTimes()
+
   settingsWindow = new BrowserWindow({
     width: (width >= 1200 ? 1024 : 600),
     height: (height >= 768 ? 720 : 500),
@@ -5202,21 +5224,11 @@ function createSettings() {
     }, 100)
   })
 
-  // Sort Time of Day Adjustments
-  // We're doing it here as it's least obtrusive to the UI. Refreshing when re-opening the window.
-  if (settings.adjustmentTimes?.length) {
-    settings.adjustmentTimes.sort((a, b) => {
-      const aVal = Utils.parseTime(a.time)
-      const bVal = Utils.parseTime(b.time)
-      return aVal - bVal
-    })
-  }
-
 }
 
 function sendSettingsBounds() {
   const newBounds = settingsWindow.getBounds()
-  settingsWindow.webContents.send("settingsWindowMove", [newBounds.x, newBounds.y])
+  settingsWindow.webContents.send("settingsWindowMove", [newBounds.x, newBounds.y, settingsWindow.isMaximized()])
 }
 
 // Native Mica (Windows 11 22H2+) replaces the fake wallpaper-based effect
@@ -5859,6 +5871,22 @@ function idleCheckShort() {
 }
 
 
+function getAdjustmentMinutes(event) {
+  const time = event.useSunCalc ? getSunCalcTime(event.sunCalc, event.offset) : event.time
+  return Utils.parseTime(time || "")
+}
+
+function sortAdjustmentTimes() {
+  if (!settings.adjustmentTimes?.length) return
+  // Resolve each solar event once. Some events don't occur at all latitudes.
+  const minutes = new Map()
+  for (const event of settings.adjustmentTimes) {
+    const value = getAdjustmentMinutes(event)
+    minutes.set(event, Number.isFinite(value) ? value : Infinity)
+  }
+  settings.adjustmentTimes.sort((a, b) => minutes.get(a) - minutes.get(b))
+}
+
 // Get the currently applicable Time of Day Adjustment
 function getCurrentAdjustmentEvent() {
 
@@ -5869,8 +5897,8 @@ function getCurrentAdjustmentEvent() {
   let foundEvent = false
   try {
     for (let event of settings.adjustmentTimes) {
-      const eventTime = (event.useSunCalc ? getSunCalcTime(event.sunCalc, event.offset) : event.time)
-      const eventValue = Utils.parseTime(eventTime)
+      const eventValue = getAdjustmentMinutes(event)
+      if (!Number.isFinite(eventValue)) continue
 
       // Check if event is not later than current time, last event time, or last found time
       if (eventValue <= nowValue) {
@@ -5898,8 +5926,8 @@ function getNextAdjustmentEvent() {
 
   try {
     for (let event of settings.adjustmentTimes) {
-      const eventTime = (event.useSunCalc ? getSunCalcTime(event.sunCalc, event.offset) : event.time)
-      const eventValue = Utils.parseTime(eventTime)
+      const eventValue = getAdjustmentMinutes(event)
+      if (!Number.isFinite(eventValue)) continue
 
       // Check if event is later than current time, and less than the last found event
       if (eventValue > currentEvent.value && (!closestEvent || eventValue < closestEvent.value)) {
@@ -5929,7 +5957,7 @@ function getCurrentAdjustmentEventLERP() {
     const current = getCurrentAdjustmentEvent()
     const next = getNextAdjustmentEvent()
 
-    if (!current || !next) return false;
+    if (!current || !next || current.value === next.value) return false;
 
     const date = new Date()
     const nowValue = (date.getHours() * 60) + (date.getMinutes() * 1)
@@ -5969,8 +5997,10 @@ function getCurrentAdjustmentEventLERP() {
 
 function getSunCalcTime(timeName = "solarNoon", offsetMinutes = 0) {
   const localTimes = SunCalc.getTimes(new Date(), settings.adjustmentTimeLatitude, settings.adjustmentTimeLongitude)
-  const time = new Date(localTimes[timeName])
-  time.setMinutes(time.getMinutes() + (parseInt(offsetMinutes) || 0))
+  const timestamp = localTimes[timeName]?.getTime?.()
+  if (!Number.isFinite(timestamp)) return ""
+  // Match the elapsed minutes shown in Settings, even across a clock change.
+  const time = new Date(timestamp + (parseInt(offsetMinutes) || 0) * 60000)
   return `${time.getHours()}:${time.getMinutes()}`
 }
 
@@ -6050,10 +6080,11 @@ function applyCurrentAdjustmentEvent(force = false, instant = true) {
 }
 
 
+// When the startup check is disabled, skip only events already due at launch.
+const startupTime = new Date()
 let lastTimeEvent = {
-  hour: new Date().getHours(),
-  minute: new Date().getMinutes(),
-  day: new Date().getDate()
+  value: startupTime.getHours() * 60 + startupTime.getMinutes(),
+  day: startupTime.getDate()
 }
 function handleBackgroundUpdate(force = false) {
   console.log("Event: handleBackgroundUpdate");

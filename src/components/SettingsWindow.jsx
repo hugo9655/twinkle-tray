@@ -9,6 +9,7 @@ Run while you still can.
 */
 
 import React, { PureComponent } from "react";
+import CoordinateInput from "./CoordinateInput";
 import Titlebar from './Titlebar'
 import Slider from "./Slider";
 import { DragDropContext, Droppable, Draggable } from "react-beautiful-dnd";
@@ -16,7 +17,7 @@ import Markdown from 'markdown-to-jsx';
 import TranslateReact from "../TranslateReact"
 import MonitorInfo from "./MonitorInfo"
 import MonitorFeatures from "./MonitorFeatures"
-import { SettingsOption, SettingsChild } from "./SettingsOption";
+import { SettingsOption, SettingsChild, SettingsOptionLabel } from "./SettingsOption";
 import SafeRender from "./SafeRender";
 import { getMonitorName, isAdjustableDisplay, displayLevel } from './utilts/monitor.util';
 import { LightSensorSettings } from "./light-sensor/LightSensorSettings";
@@ -403,9 +404,9 @@ export default class SettingsWindow extends PureComponent {
             }
         ]
         return items.map((item, index) => {
-            return (<div key={item.id} className="item" data-active={this.isSection(item.id)} data-type={item.type || "none"} onClick={() => { this.setState({ activePage: item.id }); window.currentSettingsPage = item.id; this.scrollToTop(); window.reloadReactMonitors(); window.requestMonitors(); }}>
-                <div className="icon" dangerouslySetInnerHTML={{ __html: (item.icon || "&#xE770;") }}></div><div className="label">{item.label || `Item ${index}`}</div>
-            </div>)
+            return (<button type="button" key={item.id} aria-current={this.isSection(item.id) ? "page" : undefined} className="item" data-active={this.isSection(item.id)} data-type={item.type || "none"} onClick={() => { this.setState({ activePage: item.id }); window.currentSettingsPage = item.id; this.scrollToTop(); window.reloadReactMonitors(); window.requestMonitors(); }}>
+                <div aria-hidden="true" className="icon" dangerouslySetInnerHTML={{ __html: (item.icon || "&#xE770;") }}></div><div className="label">{item.label || `Item ${index}`}</div>
+            </button>)
         })
     }
 
@@ -1327,7 +1328,7 @@ export default class SettingsWindow extends PureComponent {
         const isActive = (this.state.rawSettings?.[setting] ? true : false)
         const isVisiblyActive = (inverse ? !isActive : isActive)
         return (<div className="inputToggle-generic" data-textside={textSide}>
-            <input onChange={(e) => { this.setSetting(setting, e.target.checked) }} checked={isActive} data-checked={isVisiblyActive} type="checkbox" />
+            <SettingsOptionLabel.Consumer>{labelId => <input aria-labelledby={labelId} onChange={(e) => { this.setSetting(setting, e.target.checked) }} checked={isActive} data-checked={isVisiblyActive} type="checkbox" />}</SettingsOptionLabel.Consumer>
             <div className="text">{(isVisiblyActive ? T.t("GENERIC_ON") : T.t("GENERIC_OFF"))}</div>
         </div>)
     }
@@ -1342,9 +1343,9 @@ export default class SettingsWindow extends PureComponent {
                 <div className="window-base" data-theme={window.settings.theme || "default"}>
                     <Titlebar title={T.t("SETTINGS_TITLE")} />
                     <div className="window-base-inner">
-                        <div id="sidebar">
+                        <nav id="sidebar" aria-label={T.t("SETTINGS_TITLE")}>
                             {this.getSidebar()}
-                        </div>
+                        </nav>
                         <div id="page" ref={this.settingsPageRef}>
 
                             <SettingsPage current={this.state.activePage} id="general">
@@ -1477,11 +1478,11 @@ export default class SettingsWindow extends PureComponent {
                                             <div style={{ "display": "flex" }}>
                                                 <div style={{ marginRight: "6px", flex: 1 }}>
                                                     <label style={{ "textTransform": "capitalize" }}>{T.t("SETTINGS_TIME_LAT")}</label>
-                                                    <input type="number" min="-90" max="90" value={window.settings.adjustmentTimeLatitude * 1} onChange={(e) => this.setSetting("adjustmentTimeLatitude", e.target.value)} style={{width: "100%", boxSizing: "border-box"}} />
+                                                    <CoordinateInput min={-90} max={90} value={this.state.rawSettings?.adjustmentTimeLatitude ?? window.settings.adjustmentTimeLatitude} onCommit={(value) => this.setSetting("adjustmentTimeLatitude", value)} />
                                                 </div>
                                                 <div style={{flex: 1}}>
                                                     <label style={{ "textTransform": "capitalize" }}>{T.t("SETTINGS_TIME_LONG")}</label>
-                                                    <input type="number" min="-180" max="180" value={window.settings.adjustmentTimeLongitude * 1} onChange={(e) => this.setSetting("adjustmentTimeLongitude", e.target.value)} style={{width: "100%", boxSizing: "border-box"}} />
+                                                    <CoordinateInput min={-180} max={180} value={this.state.rawSettings?.adjustmentTimeLongitude ?? window.settings.adjustmentTimeLongitude} onCommit={(value) => this.setSetting("adjustmentTimeLongitude", value)} />
                                                 </div>
                                                 {/* I'll write better CSS later, I promise. */}
                                                 <div><label style={{opacity:0}}>Get {T.t("SETTINGS_TIME_SUN_GET")}</label><input type="button" className="button" onClick={() => window.ipc.send("get-coordinates")} value={T.t("SETTINGS_TIME_SUN_GET")} style={{lineHeight:"1.3",padding:(document.body.dataset.isWin11 === 'true' ? "9px" : "8px"),marginLeft:"6px"}} /></div>
@@ -2035,7 +2036,7 @@ function ActionItem(props) {
                             )
                         })}
                         <p><a className="button button-primary" onClick={() => {
-                            action.values.push([0])
+                            action.values.push(0)
                             props.onChange?.(action)
                         }}>+ {T.t("SETTINGS_HOTKEY_ADD_VALUE")}</a></p>
                     </div>
